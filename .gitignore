@@ -9,4 +9,8 @@
 /cache-failed
 !/cache-failed/.gitkeep
 
+# ignore the origin ETags and check times of cached images but not the directory itself
+/cache-meta
+!/cache-meta/.gitkeep
+
 /vendor/

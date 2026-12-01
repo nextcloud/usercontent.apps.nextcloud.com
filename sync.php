@@ -29,6 +29,7 @@ $supportedVersions = array_map(fn (array $ver): string => $ver['version'], $supp
 const MAX_SCREENSHOT_SIZE = 2 * 1024 * 1024; // 2 MiB
 const HTTP_TIMEOUT_S  = 30;
 const RETRY_BACKOFF_S = 6 * 3600; // don't retry a failed fetch more often than this
+const REFRESH_AFTER_S = 7 * 86400; // check a successfully fetched screenshot for changes this often
 const PROXY_URL_PREFIX = 'https://usercontent.apps.nextcloud.com/';
 const CACHE_FILE_MODE = 0644; // index.php may run as a different user than this script
 
@@ -122,9 +123,11 @@ function ensureReadable(string $cacheUrl): void {
  * @param UrlValidator $validator used to validate each redirect target
  * @param string $url URL to fetch
  * @param string[] $ips validated IP addresses the initial host resolves to
- * @return string|false the response body, or false on failure
+ * @param string|null $etag ETag of the cached copy, sent as If-None-Match
+ * @return array{status: int, body: string, etag: ?string}|false the response (status 304 when the
+ *     cached copy is still current), or false on failure
  */
-function fetchScreenshot(UrlValidator $validator, string $url, array $ips): string|false {
+function fetchScreenshot(UrlValidator $validator, string $url, array $ips, ?string $etag = null): array|false {
 	$maxRedirects = 3;
 	$redirects = 0;
 	$currentUrl = $url;
@@ -151,6 +154,7 @@ function fetchScreenshot(UrlValidator $validator, string $url, array $ips): stri
 
 		$body = '';
 		$abortedByLimit = false;
+		$responseEtag = null;
 
 		$ch = curl_init($currentUrl);
 		curl_setopt_array($ch, [
@@ -161,6 +165,13 @@ function fetchScreenshot(UrlValidator $validator, string $url, array $ips): stri
 			CURLOPT_SSL_VERIFYPEER => true,
 			CURLOPT_SSL_VERIFYHOST => 2,
 			CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+			CURLOPT_HTTPHEADER => $etag !== null ? ['If-None-Match: ' . $etag] : [],
+			CURLOPT_HEADERFUNCTION => function ($curl, $header) use (&$responseEtag): int {
+				if (stripos($header, 'ETag:') === 0) {
+					$responseEtag = trim(substr($header, 5));
+				}
+				return strlen($header);
+			},
 			CURLOPT_WRITEFUNCTION => function ($curl, $chunk) use (&$body, &$abortedByLimit): int {
 				if (strlen($body) + strlen($chunk) > MAX_SCREENSHOT_SIZE + 1) {
 					$remaining = (MAX_SCREENSHOT_SIZE + 1) - strlen($body);
@@ -199,14 +210,18 @@ function fetchScreenshot(UrlValidator $validator, string $url, array $ips): stri
 		}
 
 		if ($abortedByLimit) {
-			return $body;
+			return ['status' => $status, 'body' => $body, 'etag' => $responseEtag];
+		}
+
+		if ($errno === 0 && $status === 304 && $etag !== null) {
+			return ['status' => 304, 'body' => '', 'etag' => $responseEtag ?? $etag];
 		}
 
 		if ($errno !== 0 || $status < 200 || $status >= 300) {
 			return false;
 		}
 
-		return $body;
+		return ['status' => $status, 'body' => $body, 'etag' => $responseEtag];
 	}
 }
 
@@ -229,12 +244,14 @@ function handleScreenshot(UrlValidator $validator, array $screenshot): void {
 
 	$cacheUrl = __DIR__ . '/cache/' . $base64Url;
 	$failMarker = __DIR__ . '/cache-failed/' . $base64Url;
+	$metaUrl = __DIR__ . '/cache-meta/' . $base64Url;
 
 	if (file_exists($cacheUrl)) {
 		ensureReadable($cacheUrl);
 
 		if (!file_exists($failMarker)) {
-			// Already fetched successfully, nothing to do
+			// Fetched successfully before: only check the origin for a changed image now and then
+			refreshScreenshot($validator, $trimmedUrl, $cacheUrl, $metaUrl);
 			return;
 		}
 
@@ -246,8 +263,10 @@ function handleScreenshot(UrlValidator $validator, array $screenshot): void {
 		// Backoff has elapsed, fall through and retry the fetch
 	}
 
-	if (!is_dir(dirname($failMarker))) {
-		mkdir(dirname($failMarker), 0755, true);
+	foreach ([$failMarker, $metaUrl] as $path) {
+		if (!is_dir(dirname($path))) {
+			mkdir(dirname($path), 0755, true);
+		}
 	}
 
 	try {
@@ -257,43 +276,145 @@ function handleScreenshot(UrlValidator $validator, array $screenshot): void {
 		return;
 	}
 
-	$data = fetchScreenshot($validator, $trimmedUrl, $ips);
+	$response = fetchScreenshot($validator, $trimmedUrl, $ips);
 
-	if ($data === false) {
+	if ($response === false) {
 		markFailedFetch($cacheUrl, $failMarker, $url, 'Failed to fetch image');
 		return;
 	}
 
-	if (strlen($data) > MAX_SCREENSHOT_SIZE) {
+	if (strlen($response['body']) > MAX_SCREENSHOT_SIZE) {
 		markFailedFetch($cacheUrl, $failMarker, $url, 'Image exceeds file size limit');
 		return;
 	}
 
-	$tempUrl = tempnam(sys_get_temp_dir(), 'screenshot');
-	if ($tempUrl === false) {
-		// This should never happen, but just in case, treat this as an internal error
-		// Do nothing for now and try again later
+	try {
+		$stored = storeImage($response['body'], $cacheUrl);
+	} catch (RuntimeException $e) {
+		// A local problem, not the origin's: no placeholder and no backoff, retry next run
+		echo(sprintf("Skipped url %s (%s)\n", $url, $e->getMessage()));
+		return;
+	}
+	if (!$stored) {
+		markFailedFetch($cacheUrl, $failMarker, $url, 'Image not recognized');
 		return;
 	}
 
-	file_put_contents($tempUrl, $data);
+	if (file_exists($failMarker)) {
+		unlink($failMarker);
+	}
+	writeMeta($metaUrl, $response['etag']);
+
+	echo(sprintf("Synced url %s\n", $url));
+}
+
+/**
+ * Replaces a cache entry with an image, atomically and readable by the web
+ * server. Nothing is written if the data is not an image.
+ *
+ * @param string $data image data
+ * @param string $cacheUrl path to screenshot in cache
+ * @return bool whether the data was an image and was stored
+ * @throws RuntimeException if the image could not be written locally
+ */
+function storeImage(string $data, string $cacheUrl): bool {
+	$tempUrl = tempnam(sys_get_temp_dir(), 'screenshot');
+	if ($tempUrl === false) {
+		throw new RuntimeException('cannot create a temporary file');
+	}
+
+	if (file_put_contents($tempUrl, $data) === false) {
+		unlink($tempUrl);
+		throw new RuntimeException('cannot write a temporary file');
+	}
 
 	$mimeType = mime_content_type($tempUrl);
 	if ($mimeType === false || !str_starts_with($mimeType, 'image/')) {
 		unlink($tempUrl);
-		markFailedFetch($cacheUrl, $failMarker, $url, 'Image not recognized');
-		return;
+		return false;
 	}
 
 	// Set before the rename, so the entry is never served unreadable
 	chmod($tempUrl, CACHE_FILE_MODE);
 	rename($tempUrl, $cacheUrl);
+	return true;
+}
 
-	if (file_exists($failMarker)) {
-		unlink($failMarker);
+/**
+ * Records the origin's ETag for a cache entry. The mtime of the file is the
+ * time the origin was last checked.
+ *
+ * @param string $metaUrl path to the metadata file of the cache entry
+ * @param string|null $etag ETag the origin sent, if any
+ */
+function writeMeta(string $metaUrl, ?string $etag): void {
+	if (!is_dir(dirname($metaUrl))) {
+		mkdir(dirname($metaUrl), 0755, true);
+	}
+	file_put_contents($metaUrl, $etag ?? '');
+}
+
+/**
+ * Checks a successfully fetched screenshot for a changed image at the origin,
+ * at most every REFRESH_AFTER_S seconds. A conditional request keeps most
+ * checks at a 304. The cached image is only replaced by a valid new image; on
+ * any error the old one is kept.
+ *
+ * @param UrlValidator $validator
+ * @param string $url source URL of the screenshot
+ * @param string $cacheUrl path to screenshot in cache
+ * @param string $metaUrl path to the metadata file of the cache entry
+ */
+function refreshScreenshot(UrlValidator $validator, string $url, string $cacheUrl, string $metaUrl): void {
+	if (!file_exists($metaUrl)) {
+		// Entries from before metadata existed: spread their first check over the
+		// next REFRESH_AFTER_S instead of checking them all in one run
+		writeMeta($metaUrl, null);
+		touch($metaUrl, time() - (crc32($cacheUrl) % REFRESH_AFTER_S));
+		return;
 	}
 
-	echo(sprintf("Synced url %s\n", $url));
+	if ((time() - filemtime($metaUrl)) < REFRESH_AFTER_S) {
+		return;
+	}
+
+	$etag = file_exists($metaUrl) ? trim((string)file_get_contents($metaUrl)) : '';
+
+	try {
+		$ips = $validator->validate($url);
+		$response = fetchScreenshot($validator, $url, $ips, $etag !== '' ? $etag : null);
+	} catch (UrlValidationException $e) {
+		$response = false;
+	}
+
+	if ($response === false || strlen($response['body']) > MAX_SCREENSHOT_SIZE) {
+		// Keep serving the image we have, and check again in REFRESH_AFTER_S
+		writeMeta($metaUrl, $etag !== '' ? $etag : null);
+		echo(sprintf("Kept url %s (check for changes failed)\n", $url));
+		return;
+	}
+
+	if ($response['status'] === 304 || $response['body'] === file_get_contents($cacheUrl)) {
+		// Unchanged: leave the file alone, so the ETag browsers have stays valid
+		writeMeta($metaUrl, $response['etag']);
+		return;
+	}
+
+	try {
+		$stored = storeImage($response['body'], $cacheUrl);
+	} catch (RuntimeException $e) {
+		// A local problem: keep the old image and the old check time, so the next run retries
+		echo(sprintf("Kept url %s (%s)\n", $url, $e->getMessage()));
+		return;
+	}
+	if (!$stored) {
+		writeMeta($metaUrl, $etag !== '' ? $etag : null);
+		echo(sprintf("Kept url %s (changed origin is not an image)\n", $url));
+		return;
+	}
+
+	writeMeta($metaUrl, $response['etag']);
+	echo(sprintf("Refreshed url %s\n", $url));
 }
 
 /**
