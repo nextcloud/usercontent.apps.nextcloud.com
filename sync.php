@@ -16,20 +16,15 @@ if (php_sapi_name() !== 'cli') {
 	die('Can only be invoked from CLI');
 }
 
-$allVersionsJson = file_get_contents('https://apps.nextcloud.com/api/v1/platforms.json');
-
-if ($allVersionsJson === false) {
-	die('Unable to read platforms.json');
-}
-
-$allVersions = json_decode($allVersionsJson, true);
-$supportedVersionObjects = array_filter($allVersions, fn (array $ver): bool => $ver['isSupported'] && str_ends_with($ver['version'], '.0.0'));
-$supportedVersions = array_map(fn (array $ver): string => $ver['version'], $supportedVersionObjects);
-
 const MAX_SCREENSHOT_SIZE = 2 * 1024 * 1024; // 2 MiB
 const HTTP_TIMEOUT_S  = 30;
 const RETRY_BACKOFF_S = 6 * 3600; // don't retry a failed fetch more often than this
 const PROXY_URL_PREFIX = 'https://usercontent.apps.nextcloud.com/';
+// Every app the app store shows, including integrations, and the ExApps
+const APP_LISTS = [
+	'https://apps.nextcloud.com/api/v1/apps.json',
+	'https://apps.nextcloud.com/api/v1/appapi_apps.json',
+];
 const CACHE_FILE_MODE = 0644; // index.php may run as a different user than this script
 
 /**
@@ -212,10 +207,10 @@ function fetchScreenshot(UrlValidator $validator, string $url, array $ips): stri
 
 /**
  * @param UrlValidator $validator
- * @param array $screenshot decoded JSON of a single screenshot entry
+ * @param string $screenshotUrl screenshot or small thumbnail URL as served by the app store
  */
-function handleScreenshot(UrlValidator $validator, array $screenshot): void {
-	$resolved = resolveScreenshotUrl($screenshot['url']);
+function handleScreenshot(UrlValidator $validator, string $screenshotUrl): void {
+	$resolved = resolveScreenshotUrl($screenshotUrl);
 	if ($resolved === null) {
 		return;
 	}
@@ -304,35 +299,27 @@ function handleApps(array $apps): void {
 
 	foreach ($apps as $app) {
 		foreach ($app['screenshots'] as $screenshot) {
-			try {
-				handleScreenshot($validator, $screenshot);
-			} catch (\Throwable $e) {
-				// A single broken screenshot must never abort the whole sync run
-				echo(sprintf("Error while syncing %s: %s\n", $screenshot['url'] ?? '?', $e->getMessage()));
+			// The app list shows the small thumbnail instead of the screenshot when an app sets one
+			foreach (array_filter([$screenshot['url'] ?? '', $screenshot['smallThumbnail'] ?? '']) as $url) {
+				try {
+					handleScreenshot($validator, $url);
+				} catch (\Throwable $e) {
+					// A single broken screenshot must never abort the whole sync run
+					echo(sprintf("Error while syncing %s: %s\n", $url, $e->getMessage()));
+				}
 			}
 		}
 	}
 }
 
-foreach($supportedVersions as $version) {
-	$json = file_get_contents(
-		sprintf('https://apps.nextcloud.com/api/v1/platform/%s/apps.json', $version)
-	);
+foreach (APP_LISTS as $listUrl) {
+	$json = file_get_contents($listUrl);
+	$apps = $json === false ? null : json_decode($json, true);
 
-	if ($json === false) {
-		echo(sprintf("Unable to read apps.json for version %s\n", $version));
+	if (!is_array($apps)) {
+		echo(sprintf("Unable to read %s\n", $listUrl));
 		continue;
 	}
 
-	$apps = json_decode($json, true);
 	handleApps($apps);
 }
-
-$json = file_get_contents('https://apps.nextcloud.com/api/v1/appapi_apps.json');
-
-if ($json === false) {
-	die('Unable to read appapi_apps.json');
-}
-
-$apps = json_decode($json, true);
-handleApps($apps);
