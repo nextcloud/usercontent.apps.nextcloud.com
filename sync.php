@@ -21,10 +21,12 @@ const HTTP_TIMEOUT_S  = 30;
 const RETRY_BACKOFF_S = 6 * 3600; // don't retry a failed fetch more often than this
 const REFRESH_AFTER_S = 7 * 86400; // check a successfully fetched screenshot for changes this often
 const PROXY_URL_PREFIX = 'https://usercontent.apps.nextcloud.com/';
-// Every app the app store shows, including integrations, and the ExApps
+// Every app the app store shows, including integrations, and the ExApps.
+// screenshots.json also has the enterprise-only apps, which the two other lists leave out.
 const APP_LISTS = [
 	'https://apps.nextcloud.com/api/v1/apps.json',
 	'https://apps.nextcloud.com/api/v1/appapi_apps.json',
+	'https://apps.nextcloud.com/api/v1/screenshots.json',
 ];
 const CACHE_FILE_MODE = 0644; // index.php may run as a different user than this script
 
